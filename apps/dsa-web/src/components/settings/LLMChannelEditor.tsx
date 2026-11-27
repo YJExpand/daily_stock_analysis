@@ -9,7 +9,9 @@ import type { ChannelProtocol } from './llmProviderTemplates';
 import {
   LLM_PROVIDER_CAPABILITY_LABELS,
   LLM_PROVIDER_TEMPLATES,
+  MODELFLARE_DEFAULT_MODEL,
   MODEL_PLACEHOLDERS_BY_PROTOCOL,
+  filterDiscoveredTextModels,
   getProviderTemplate,
   isKnownProviderTemplate,
 } from './llmProviderTemplates';
@@ -143,7 +145,24 @@ interface LLMChannelEditorProps {
   modelProviderPrefixes?: string[];
   onSaved: (updatedItems: Array<{ key: string; value: string }>) => void | Promise<void>;
   onDraftItemsChange?: (items: Array<{ key: string; value: string }>) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onSavingChange?: (saving: boolean) => void;
+  draftResetToken?: number;
+  llmYamlActive?: boolean;
   disabled?: boolean;
+}
+
+/** Return a shallow copy without `channelId`, preserving identity when absent. */
+function omitChannelStateKey<T>(
+  previous: Record<string, T>,
+  channelId: string,
+): Record<string, T> {
+  if (!(channelId in previous)) {
+    return previous;
+  }
+  const next = { ...previous };
+  delete next[channelId];
+  return next;
 }
 
 interface ChannelRowProps {
@@ -158,9 +177,9 @@ interface ChannelRowProps {
   modelProviderPrefixes: ReadonlySet<string>;
   onUpdate: (index: number, field: keyof ChannelConfig, value: string | boolean) => void;
   onRemove: (index: number) => void;
-  onToggleExpand: (index: number) => void;
-  onToggleKeyVisibility: (index: number, nextVisible: boolean) => void;
-  onTest: (channel: ChannelConfig, index: number) => void;
+  onToggleExpand: (channelId: string) => void;
+  onToggleKeyVisibility: (channelId: string, nextVisible: boolean) => void;
+  onTest: (channel: ChannelConfig) => void;
   onDiscoverModels: (channel: ChannelConfig) => void;
   onToggleCapability: (channel: ChannelConfig, capability: LLMCapabilityCheck) => void;
   onCheckCapabilities: (channel: ChannelConfig) => void;
@@ -263,6 +282,9 @@ function resolveInitialChannelApiKeySource(
   if (apiKeysValue) {
     return initialItemSourceByKey.get(apiKeysKey);
   }
+  if (upperName === 'MODELFLARE' && initialItemValueByKey.get('MODELFLARE_KEY')) {
+    return initialItemSourceByKey.get('MODELFLARE_KEY');
+  }
   return initialItemSourceByKey.get(apiKeysKey) ?? initialItemSourceByKey.get(apiKeyKey);
 }
 
@@ -292,6 +314,9 @@ function resolveInitialChannelApiKeyValue(
   }
   if (apiKeyValue) {
     return apiKeyValue;
+  }
+  if (upperName === 'MODELFLARE') {
+    return itemValueByKey.get('MODELFLARE_KEY') || '';
   }
   return itemValueByKey.get(apiKeysKey) || itemValueByKey.get(apiKeyKey) || '';
 }
@@ -414,10 +439,10 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
   const runtimeCapabilityOptions = isHermesChannel(channel)
     ? RUNTIME_CAPABILITY_OPTIONS.filter((option) => option.value === 'json')
     : RUNTIME_CAPABILITY_OPTIONS;
-  const discoveredModels = discoveryState?.models || [];
+  const discoveredModels = filterDiscoveredTextModels(discoveryState?.models || []);
   const manualOnlyModels = selectedModels.filter(
     (model) => !discoveredModels.some((discoveredModel) => (
-      areModelsEquivalent(model, discoveredModel, channel.protocol, modelProviderPrefixes)
+      areModelsEquivalent(model, discoveredModel, channel.protocol, modelProviderPrefixes, channel.baseUrl)
     )),
   );
   const modelCount = selectedModels.length;
@@ -449,11 +474,11 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
     <div className="mb-2 overflow-hidden rounded-xl border border-[var(--settings-border)] bg-[var(--settings-surface)] shadow-soft-card transition-[background-color,border-color,box-shadow] duration-200 hover:border-[var(--settings-border-strong)] hover:bg-[var(--settings-surface-hover)]">
       <div
         className="flex cursor-pointer select-none items-center gap-2.5 px-4 py-3 transition-colors"
-        onClick={() => onToggleExpand(index)}
+        onClick={() => onToggleExpand(channel.id)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            onToggleExpand(index);
+            onToggleExpand(channel.id);
           }
         }}
         role="button"
@@ -663,7 +688,7 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
             allowTogglePassword
             iconType="key"
             passwordVisible={visibleKey}
-            onPasswordVisibleChange={(nextVisible) => onToggleKeyVisibility(index, nextVisible)}
+            onPasswordVisibleChange={(nextVisible) => onToggleKeyVisibility(channel.id, nextVisible)}
             value={channel.apiKey}
             disabled={busy}
             onChange={(e) => onUpdate(index, 'apiKey', e.target.value)}
@@ -714,13 +739,13 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
                       <input
                         type="checkbox"
                         checked={selectedModels.some((selectedModel) => (
-                          areModelsEquivalent(selectedModel, model, channel.protocol, modelProviderPrefixes)
+                          areModelsEquivalent(selectedModel, model, channel.protocol, modelProviderPrefixes, channel.baseUrl)
                         ))}
                         disabled={busy}
                         onChange={() => onUpdate(
                           index,
                           'models',
-                          toggleModelSelection(channel.models, model, channel.protocol, modelProviderPrefixes),
+                          toggleModelSelection(channel.models, model, channel.protocol, modelProviderPrefixes, channel.baseUrl),
                         )}
                         className="settings-input-checkbox h-4 w-4 rounded border-border/70 bg-base"
                       />
@@ -767,7 +792,7 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
               size="sm"
               className="px-3 text-[11px] shadow-none"
               disabled={busy}
-              onClick={() => onTest(channel, index)}
+              onClick={() => onTest(channel)}
             >
               {testState?.status === 'loading' ? '测试中...' : '测试连接'}
             </Button>
@@ -920,6 +945,10 @@ function inferProtocol(protocol: string, baseUrl: string, models: string[]): Cha
     return explicit;
   }
 
+  if (isVendorModelGatewayBaseUrl(baseUrl)) {
+    return 'openai';
+  }
+
   const firstPrefixedModel = models.find((model) => model.includes('/'));
   if (firstPrefixedModel) {
     return normalizeProtocol(firstPrefixedModel.split('/', 1)[0]);
@@ -981,8 +1010,9 @@ function getModelComparisonKey(
   model: string,
   protocol: ChannelProtocol,
   modelProviderPrefixes: ReadonlySet<string>,
+  baseUrl = '',
 ): string {
-  const normalizedModel = normalizeModelForRuntime(model, protocol, modelProviderPrefixes).trim();
+  const normalizedModel = normalizeModelForRuntime(model, protocol, modelProviderPrefixes, baseUrl).trim();
   const parsed = parseModelRef(normalizedModel);
   if (!parsed.name) {
     return '';
@@ -995,9 +1025,10 @@ function areModelsEquivalent(
   b: string,
   protocol: ChannelProtocol,
   modelProviderPrefixes: ReadonlySet<string>,
+  baseUrl = '',
 ): boolean {
-  const left = getModelComparisonKey(a, protocol, modelProviderPrefixes);
-  const right = getModelComparisonKey(b, protocol, modelProviderPrefixes);
+  const left = getModelComparisonKey(a, protocol, modelProviderPrefixes, baseUrl);
+  const right = getModelComparisonKey(b, protocol, modelProviderPrefixes, baseUrl);
   return left !== '' && left === right;
 }
 
@@ -1006,10 +1037,11 @@ function toggleModelSelection(
   targetModel: string,
   protocol: ChannelProtocol,
   modelProviderPrefixes: ReadonlySet<string>,
+  baseUrl = '',
 ): string {
   const selectedModels = splitModels(models);
   const index = selectedModels.findIndex((model) => (
-    areModelsEquivalent(model, targetModel, protocol, modelProviderPrefixes)
+    areModelsEquivalent(model, targetModel, protocol, modelProviderPrefixes, baseUrl)
   ));
   if (index >= 0) {
     return selectedModels.filter((_, itemIndex) => itemIndex !== index).join(',');
@@ -1026,14 +1058,38 @@ const PROTOCOL_ALIASES: Record<string, string> = {
   openai_compat: 'openai',
 };
 
+function isVendorModelGatewayBaseUrl(baseUrl: string): boolean {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const hostname = new URL(trimmed).hostname.toLowerCase();
+    return hostname === 'requesty.ai' || hostname.endsWith('.requesty.ai') || hostname === 'api.x6.ai';
+  } catch {
+    return false;
+  }
+}
+
 function normalizeModelForRuntime(
   model: string,
   protocol: ChannelProtocol,
   modelProviderPrefixes: ReadonlySet<string>,
+  baseUrl = '',
 ): string {
   const trimmedModel = model.trim();
   if (!trimmedModel) {
     return trimmedModel;
+  }
+
+  // Mirrors normalize_llm_channel_model: Vendor model IDs keep the OpenAI gateway route.
+  if (
+    protocol === 'openai'
+    && trimmedModel.includes('/')
+    && trimmedModel.split('/', 1)[0].trim().toLowerCase() !== 'openai'
+    && isVendorModelGatewayBaseUrl(baseUrl)
+  ) {
+    return `openai/${trimmedModel}`;
   }
 
   if (trimmedModel.includes('/')) {
@@ -1057,9 +1113,10 @@ function resolveModelPreview(
   models: string,
   protocol: ChannelProtocol,
   modelProviderPrefixes: ReadonlySet<string>,
+  baseUrl = '',
 ): string[] {
   return splitModels(models).map((model) => (
-    normalizeModelForRuntime(model, protocol, modelProviderPrefixes)
+    normalizeModelForRuntime(model, protocol, modelProviderPrefixes, baseUrl)
   ));
 }
 
@@ -1077,7 +1134,7 @@ function resolveChannelRouteModels(
     const models = splitModels(channel.models);
     return (models.length > 0 ? models : [HERMES_DEFAULT_MODEL]).map(canonicalizeHermesRouteModel);
   }
-  return resolveModelPreview(channel.models, channel.protocol, modelProviderPrefixes);
+  return resolveModelPreview(channel.models, channel.protocol, modelProviderPrefixes, channel.baseUrl);
 }
 
 function buildRouteProvenanceMap(
@@ -1428,7 +1485,11 @@ function parseChannelsFromItems(
   itemSourceByKey: Map<string, boolean> = new Map(),
 ): ChannelConfig[] {
   const itemMap = new Map(items.map((item) => [item.key.toUpperCase(), item.value]));
-  const channelNames = (itemMap.get('LLM_CHANNELS') || '')
+  const implicitModelflare = splitModels(itemMap.get('MODELFLARE_KEY') || '').length > 0
+    || splitModels(itemMap.get('LLM_MODELFLARE_API_KEY') || '').length > 0
+    || splitModels(itemMap.get('LLM_MODELFLARE_API_KEYS') || '').length > 0;
+  const channelNames = ((itemMap.get('LLM_CHANNELS') || '').trim()
+    || (implicitModelflare ? 'modelflare' : ''))
     .split(',')
     .map((segment) => segment.trim())
     .filter(Boolean);
@@ -1436,7 +1497,14 @@ function parseChannelsFromItems(
   return channelNames.map((name, index) => {
     const upperName = name.toUpperCase();
     const baseUrl = itemMap.get(`LLM_${upperName}_BASE_URL`) || '';
-    const rawModels = itemMap.get(`LLM_${upperName}_MODELS`) || '';
+    const primaryModel = (itemMap.get('LITELLM_MODEL') || '').trim()
+      || `openai/${MODELFLARE_DEFAULT_MODEL}`;
+    const inheritedModels = channelNames.length === 1 && upperName === 'MODELFLARE'
+      && primaryModel.startsWith('openai/') && primaryModel.slice(7).trim()
+      ? [...new Set([primaryModel, ...splitModels(itemMap.get('LITELLM_FALLBACK_MODELS') || '')]
+        .filter((model) => model.startsWith('openai/') && model.slice(7).trim()))]
+      : [];
+    const rawModels = (itemMap.get(`LLM_${upperName}_MODELS`) || '').trim() || inheritedModels.join(',');
     const models = splitModels(rawModels);
 
     return {
@@ -1535,8 +1603,13 @@ function buildFilteredChannelUpdateItems({
     ...buildChangedItemKeys(channels, initialChannels, initialItemSourceByKey, savedItemMap),
     ...runtimeConfigChangedKeys(runtimeConfig, initialRuntimeConfig),
   ]);
-  return channelsToUpdateItems(channels, initialNames, runtimeConfig, managesRuntimeConfig).filter((item) => {
+  const usesSimpleModelflare = Boolean(savedItemMap.get('MODELFLARE_KEY'))
+    && !(savedItemMap.get('LLM_CHANNELS') || '').trim()
+    && !(savedItemMap.get('LLM_MODELFLARE_API_KEY') || '').trim()
+    && !(savedItemMap.get('LLM_MODELFLARE_API_KEYS') || '').trim();
+  const updates = channelsToUpdateItems(channels, initialNames, runtimeConfig, managesRuntimeConfig).filter((item) => {
     const itemKey = item.key.toUpperCase();
+    if (usesSimpleModelflare && !changedKeys.has(itemKey)) return false;
     const initialItemSource = initialItemSourceByKey.get(itemKey);
     if (initialItemSource === false) {
       return changedKeys.has(itemKey);
@@ -1546,6 +1619,20 @@ function buildFilteredChannelUpdateItems({
     }
     return true;
   });
+  if (usesSimpleModelflare) {
+    const current = channels.find((channel) => channel.name.toLowerCase() === 'modelflare');
+    const previous = initialChannels.find((channel) => channel.name.toLowerCase() === 'modelflare');
+    if (current?.apiKey !== previous?.apiKey) {
+      updates.push({ key: 'MODELFLARE_KEY', value: current?.apiKey || '' });
+    }
+    return updates.filter((item) => item.key !== 'LLM_MODELFLARE_API_KEY' && item.key !== 'LLM_MODELFLARE_API_KEYS');
+  }
+  const removedModelflare = initialNames.some((name) => name.toLowerCase() === 'modelflare')
+    && !channels.some((channel) => channel.name.toLowerCase() === 'modelflare');
+  if (removedModelflare && managesRuntimeConfig && (savedItemMap.get('MODELFLARE_KEY') || '').trim()) {
+    updates.push({ key: 'MODELFLARE_KEY', value: '' });
+  }
+  return updates;
 }
 
 function buildChannelDraftItems({
@@ -1603,6 +1690,10 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   modelProviderPrefixes = [],
   onSaved,
   onDraftItemsChange,
+  onDirtyChange,
+  onSavingChange,
+  draftResetToken = 0,
+  llmYamlActive,
   disabled = false,
 }) => {
   const initialItemSourceByKey = useMemo(() => {
@@ -1637,11 +1728,14 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   const hasPersistedHermesSecret = (channel: ChannelConfig): boolean => (
     isHermesChannel(channel) && initialItemSourceByKey.get('LLM_HERMES_API_KEY') === true
   );
-  const hasLitellmConfig = useMemo(
-    () => items.some((item) => item.key === 'LITELLM_CONFIG' && item.value.trim().length > 0),
-    [items],
-  );
-  const managesRuntimeConfig = !hasLitellmConfig;
+  // When a valid YAML source is active, the generic settings fields own the
+  // runtime model aliases. The channel editor must not submit empty values
+  // for aliases that only exist in YAML. If the API does not provide the
+  // source status, retain the legacy path-based fallback for older clients.
+  const hasActiveYaml = llmYamlActive ?? items.some((item) => item.key === 'LITELLM_CONFIG'
+    && item.value.trim().length > 0
+    && item.rawValueExists !== false);
+  const managesRuntimeConfig = !hasActiveYaml;
   const modelProviderPrefixSet = useMemo(
     () => new Set(modelProviderPrefixes.map((provider) => provider.trim().toLowerCase()).filter(Boolean)),
     [modelProviderPrefixes],
@@ -1660,42 +1754,140 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     | null
   >(null);
   const [saveWarnings, setSaveWarnings] = useState<string[]>([]);
-  const [visibleKeys, setVisibleKeys] = useState<Record<number, boolean>>({});
-  const [testStates, setTestStates] = useState<Record<number, ChannelTestState>>({});
+  const [visibleKeys, setVisibleKeys] = useState<Record<string, boolean>>({});
+  const [testStates, setTestStates] = useState<Record<string, ChannelTestState>>({});
   const [discoveryStates, setDiscoveryStates] = useState<Record<string, ChannelDiscoveryState>>({});
   const [capabilityStates, setCapabilityStates] = useState<Record<string, ChannelCapabilityState>>({});
-  const [expandedRows, setExpandedRows] = useState<Record<number, boolean>>({});
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [isCollapsed, setIsCollapsed] = useState(false);
-  const [addPreset, setAddPreset] = useState('aihubmix');
+  const [addPreset, setAddPreset] = useState(LLM_PROVIDER_TEMPLATES[0].channelId);
+  const registration = getProviderTemplate(addPreset)?.registration;
   const addChannelIdRef = useRef(0);
   const lastDraftFingerprintRef = useRef<string | null>(null);
   const onDraftItemsChangeRef = useRef(onDraftItemsChange);
+  const mountedRef = useRef(true);
+  const saveInFlightRef = useRef(false);
 
+  const prevDraftResetTokenRef = useRef(draftResetToken);
   const prevChannelsRef = useRef(channelsFingerprint);
   const prevRuntimeRef = useRef(runtimeFingerprint);
-  const pendingSaveFeedbackFingerprintRef = useRef<{ channels: string; runtime: string } | null>(null);
+  const previousInitialChannelsRef = useRef(initialChannels);
+  const previousInitialRuntimeConfigRef = useRef(initialRuntimeConfig);
+  const removedInitialChannelNamesRef = useRef<Set<string>>(new Set());
+  const pendingSaveFeedbackFingerprintRef = useRef<{
+    channels: string;
+    runtime: string;
+    resetAfterSave?: boolean;
+  } | null>(null);
+  const testNonceRef = useRef<Record<string, number>>({});
+  const testRequestIdRef = useRef(0);
   const discoveryNonceRef = useRef<Record<string, number>>({});
   const discoveryRequestIdRef = useRef(0);
   const capabilityNonceRef = useRef<Record<string, number>>({});
   const capabilityRequestIdRef = useRef(0);
 
   useEffect(() => {
-    if (prevChannelsRef.current === channelsFingerprint && prevRuntimeRef.current === runtimeFingerprint) {
+    if (prevChannelsRef.current === channelsFingerprint && prevRuntimeRef.current === runtimeFingerprint
+      && prevDraftResetTokenRef.current === draftResetToken) {
       return;
     }
+    const isExplicitReset = prevDraftResetTokenRef.current !== draftResetToken;
+    const previousInitialChannels = previousInitialChannelsRef.current;
+    const previousInitialRuntimeConfig = previousInitialRuntimeConfigRef.current;
+    prevDraftResetTokenRef.current = draftResetToken;
     prevChannelsRef.current = channelsFingerprint;
     prevRuntimeRef.current = runtimeFingerprint;
+    // Keep snapshots for channels that temporarily disappear from `items`.
+    // The shorthand MODELFLARE_KEY path can do exactly that while its draft
+    // value is cleared and then entered again.
+    const nextInitialChannelNames = new Set(initialChannels.map((channel) => channel.name.toLowerCase()));
+    previousInitialChannelsRef.current = [
+      ...initialChannels,
+      ...previousInitialChannels.filter((channel) => !nextInitialChannelNames.has(channel.name.toLowerCase())),
+    ];
+    previousInitialRuntimeConfigRef.current = initialRuntimeConfig;
     const pendingSaveFeedbackFingerprint = pendingSaveFeedbackFingerprintRef.current;
-    const preserveSaveFeedback = pendingSaveFeedbackFingerprint?.channels === channelsFingerprint
+    const resetAfterSave = pendingSaveFeedbackFingerprint?.resetAfterSave === true;
+    const preserveSaveFeedback = !resetAfterSave
+      && pendingSaveFeedbackFingerprint?.channels === channelsFingerprint
       && pendingSaveFeedbackFingerprint.runtime === runtimeFingerprint;
     pendingSaveFeedbackFingerprintRef.current = null;
-    setChannels(initialChannels);
-    setRuntimeConfig(initialRuntimeConfig);
+    if (isExplicitReset) {
+      removedInitialChannelNamesRef.current = new Set();
+      setChannels(initialChannels);
+      setRuntimeConfig(initialRuntimeConfig);
+    } else if (resetAfterSave) {
+      removedInitialChannelNamesRef.current = new Set();
+      setChannels(initialChannels);
+      setRuntimeConfig(initialRuntimeConfig);
+    } else {
+      setChannels((currentChannels) => {
+        const removedInitialChannelNames = removedInitialChannelNamesRef.current;
+        const currentChannelNames = new Set(currentChannels.map((channel) => channel.name.toLowerCase()));
+        previousInitialChannels.forEach((channel) => {
+          const name = channel.name.toLowerCase();
+          if (!currentChannelNames.has(name)) {
+            removedInitialChannelNames.add(name);
+          }
+        });
+        currentChannelNames.forEach((name) => removedInitialChannelNames.delete(name));
+        const nextChannelNames = new Set(initialChannels.map((channel) => channel.name.toLowerCase()));
+        const mergedChannels = initialChannels.flatMap((nextInitial) => {
+          if (removedInitialChannelNames.has(nextInitial.name.toLowerCase())
+            && !currentChannelNames.has(nextInitial.name.toLowerCase())) {
+            return [];
+          }
+          const currentChannel = currentChannels.find(
+            (channel) => channel.id === nextInitial.id
+              || channel.name.toLowerCase() === nextInitial.name.toLowerCase(),
+          );
+          const previousInitial = previousInitialChannels.find(
+            (channel) => channel.id === nextInitial.id
+              || channel.name.toLowerCase() === nextInitial.name.toLowerCase(),
+          );
+          if (!currentChannel || !previousInitial) {
+            return [nextInitial];
+          }
+          const merged = { ...nextInitial };
+          (['name', 'protocol', 'apiSurface', 'baseUrl', 'apiKey', 'models', 'enabled'] as const).forEach((field) => {
+            if (currentChannel[field] !== previousInitial[field]) {
+              Object.assign(merged, { [field]: currentChannel[field] });
+            }
+          });
+          return [merged];
+        });
+
+        // A locally added channel has no previous initial snapshot. Keep it
+        // until the user explicitly resets, but drop channels removed by the
+        // external draft update.
+        return [
+          ...mergedChannels,
+          ...currentChannels.filter((channel) => {
+            if (nextChannelNames.has(channel.name.toLowerCase())) return false;
+            const previousInitial = previousInitialChannels.find((initial) => (
+              initial.id === channel.id || initial.name.toLowerCase() === channel.name.toLowerCase()
+            ));
+            if (!previousInitial) return true;
+            return !channelsAreEqual(channel, previousInitial);
+          }),
+        ];
+      });
+      setRuntimeConfig((currentRuntime) => {
+        const merged = { ...initialRuntimeConfig };
+        (['primaryModel', 'agentPrimaryModel', 'fallbackModels', 'visionModel', 'temperature'] as const).forEach((field) => {
+          if (JSON.stringify(currentRuntime[field]) !== JSON.stringify(previousInitialRuntimeConfig[field])) {
+            Object.assign(merged, { [field]: currentRuntime[field] });
+          }
+        });
+        return merged;
+      });
+    }
     setVisibleKeys({});
     setTestStates({});
     setDiscoveryStates({});
     setCapabilityStates({});
     setExpandedRows({});
+    testNonceRef.current = {};
     discoveryNonceRef.current = {};
     capabilityNonceRef.current = {};
     if (!preserveSaveFeedback) {
@@ -1703,7 +1895,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       setSaveWarnings([]);
     }
     setIsCollapsed(false);
-  }, [channelsFingerprint, runtimeFingerprint, initialChannels, initialRuntimeConfig]);
+  }, [channelsFingerprint, runtimeFingerprint, initialChannels, initialRuntimeConfig, draftResetToken]);
 
   const routeProvenanceMap = useMemo(() => {
     if (!managesRuntimeConfig) {
@@ -1764,6 +1956,16 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     return channels.some((channel, index) => !channelsAreEqual(channel, initialChannels[index]));
   }, [channels, initialChannels, initialRuntimeConfig, runtimeConfig]);
 
+  useEffect(() => {
+    onDirtyChange?.(hasChanges);
+    return () => onDirtyChange?.(false);
+  }, [hasChanges, onDirtyChange]);
+
+  useEffect(() => {
+    onSavingChange?.(isSaving);
+    return () => onSavingChange?.(false);
+  }, [isSaving, onSavingChange]);
+
   const draftItems = useMemo(() => buildChannelDraftItems({
     hasChanges,
     channels,
@@ -1799,8 +2001,15 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     onDraftItemsChange(draftItems);
   }, [draftFingerprint, draftItems, onDraftItemsChange]);
 
-  useEffect(() => () => {
-    onDraftItemsChangeRef.current?.([]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      testNonceRef.current = {};
+      discoveryNonceRef.current = {};
+      capabilityNonceRef.current = {};
+      onDraftItemsChangeRef.current?.([]);
+    };
   }, []);
 
   const busy = disabled || isSaving;
@@ -1828,25 +2037,13 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
 
       return updated;
     }));
-    setTestStates((previous) => {
-      if (!(index in previous)) {
-        return previous;
-      }
-      const next = { ...previous };
-      delete next[index];
-      return next;
-    });
-    if (field !== 'models' && field !== 'enabled') {
-      setDiscoveryStates((previous) => {
-        const channel = channels.find((_, itemIndex) => itemIndex === index);
-        if (!channel || !(channel.id in previous)) {
-          return previous;
-        }
-        const next = { ...previous };
-        delete next[channel.id];
-        delete discoveryNonceRef.current[channel.id];
-        return next;
-      });
+    if (currentChannel) {
+      delete testNonceRef.current[currentChannel.id];
+      setTestStates((previous) => omitChannelStateKey(previous, currentChannel.id));
+    }
+    if (currentChannel && field !== 'models' && field !== 'enabled') {
+      delete discoveryNonceRef.current[currentChannel.id];
+      setDiscoveryStates((previous) => omitChannelStateKey(previous, currentChannel.id));
     }
     if (currentChannel) {
       delete capabilityNonceRef.current[currentChannel.id];
@@ -1872,31 +2069,17 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   const removeChannel = (index: number) => {
     const removedChannelId = channels[index]?.id || '';
     setChannels((previous) => previous.filter((_, rowIndex) => rowIndex !== index));
-    setVisibleKeys({});
-    setTestStates({});
-    setDiscoveryStates((previous) => {
-      if (!removedChannelId) {
-        return previous;
-      }
-      const next = { ...previous };
-      delete next[removedChannelId];
-      return next;
-    });
-    setCapabilityStates((previous) => {
-      if (!removedChannelId || !(removedChannelId in previous)) {
-        return previous;
-      }
-      const next = { ...previous };
-      delete next[removedChannelId];
-      return next;
-    });
-    if (removedChannelId) {
-      const nextNonce = { ...discoveryNonceRef.current };
-      delete nextNonce[removedChannelId];
-      discoveryNonceRef.current = nextNonce;
-      delete capabilityNonceRef.current[removedChannelId];
+    if (!removedChannelId) {
+      return;
     }
-    setExpandedRows({});
+    delete testNonceRef.current[removedChannelId];
+    delete discoveryNonceRef.current[removedChannelId];
+    delete capabilityNonceRef.current[removedChannelId];
+    setVisibleKeys((previous) => omitChannelStateKey(previous, removedChannelId));
+    setTestStates((previous) => omitChannelStateKey(previous, removedChannelId));
+    setDiscoveryStates((previous) => omitChannelStateKey(previous, removedChannelId));
+    setCapabilityStates((previous) => omitChannelStateKey(previous, removedChannelId));
+    setExpandedRows((previous) => omitChannelStateKey(previous, removedChannelId));
   };
 
   const addChannel = () => {
@@ -1904,6 +2087,8 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     if (!preset) {
       return;
     }
+    addChannelIdRef.current += 1;
+    const newChannelId = `added:${addChannelIdRef.current}`;
     setChannels((previous) => {
       const existingNames = new Set(previous.map((channel) => channel.name));
       const baseName = addPreset === 'custom' ? 'custom' : addPreset;
@@ -1917,7 +2102,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       return [
         ...previous,
         {
-          id: `added:${addChannelIdRef.current += 1}`,
+          id: newChannelId,
           name: nextName,
           protocol: preset.protocol,
           apiSurface: 'chat_completions',
@@ -1928,16 +2113,14 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         },
       ];
     });
-    setTestStates({});
-    setDiscoveryStates({});
-    setCapabilityStates({});
-    discoveryNonceRef.current = {};
-    capabilityNonceRef.current = {};
-    setExpandedRows((prev) => ({ ...prev, [channels.length]: true }));
+    setExpandedRows((prev) => ({ ...prev, [newChannelId]: true }));
     setIsCollapsed(false);
   };
 
   const handleSave = async () => {
+    if (busy || saveInFlightRef.current) {
+      return;
+    }
     const hasEmptyName = channels.some((channel) => !channel.name.trim());
     if (hasEmptyName) {
       setSaveMessage({ type: 'local-error', text: '渠道名称不能为空，且只能包含字母、数字或下划线。' });
@@ -2007,6 +2190,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       }
     }
 
+    saveInFlightRef.current = true;
     setIsSaving(true);
     setSaveMessage(null);
     setSaveWarnings([]);
@@ -2029,33 +2213,66 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         items: updateItems,
       });
       const responseWarnings = response.warnings || [];
+      const resetAfterSave = updateItems.some((item) => (
+        item.key.toUpperCase() === 'LLM_HERMES_API_KEY'
+        || (item.key.toUpperCase() === 'MODELFLARE_KEY' && !item.value.trim())
+      ));
+      if (mountedRef.current) {
+        pendingSaveFeedbackFingerprintRef.current = {
+          channels: JSON.stringify(parseChannelsFromItems(updateItems)),
+          runtime: JSON.stringify(parseRuntimeConfigFromItems(updateItems)),
+          resetAfterSave,
+        };
+      }
+      // Still notify parent so unmounting mid-save (e.g., parent reload overlay) never leaves stale configVersion/items.
       await onSaved(updateItems);
-      pendingSaveFeedbackFingerprintRef.current = {
-        channels: JSON.stringify(parseChannelsFromItems(updateItems)),
-        runtime: JSON.stringify(parseRuntimeConfigFromItems(updateItems)),
-      };
+      if (!mountedRef.current) {
+        return;
+      }
+      if (resetAfterSave) {
+        setChannels((currentChannels) => currentChannels.map((channel) => {
+          const initialChannel = initialChannels.find((initial) => (
+            initial.id === channel.id || initial.name.toLowerCase() === channel.name.toLowerCase()
+          ));
+          return initialChannel ? { ...channel, apiKey: initialChannel.apiKey } : channel;
+        }));
+        onDraftItemsChangeRef.current?.([]);
+      }
       setSaveWarnings(responseWarnings);
       setSaveMessage({ type: 'success', text: managesRuntimeConfig ? 'AI 配置已保存' : '渠道配置已保存' });
     } catch (error: unknown) {
+      if (!mountedRef.current) {
+        return;
+      }
+      pendingSaveFeedbackFingerprintRef.current = null;
       setSaveWarnings([]);
       setSaveMessage({ type: 'error', error: getParsedApiError(error) });
     } finally {
-      setIsSaving(false);
+      saveInFlightRef.current = false;
+      if (mountedRef.current) {
+        setIsSaving(false);
+      }
     }
   };
 
-  const handleTest = async (channel: ChannelConfig, index: number) => {
+  const handleTest = async (channel: ChannelConfig) => {
     if (hasRuntimeOnlyMaskedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel))) {
+      delete testNonceRef.current[channel.id];
       setTestStates((previous) => ({
         ...previous,
-        [index]: { status: 'error', text: RUNTIME_ONLY_HERMES_SECRET_MESSAGE },
+        [channel.id]: { status: 'error', text: RUNTIME_ONLY_HERMES_SECRET_MESSAGE },
       }));
       return;
     }
 
+    const requestId = testRequestIdRef.current + 1;
+    testRequestIdRef.current = requestId;
+    testNonceRef.current[channel.id] = requestId;
+    const nonce = requestId;
+
     setTestStates((previous) => ({
       ...previous,
-      [index]: { status: 'loading', text: '测试中...' },
+      [channel.id]: { status: 'loading', text: '测试中...' },
     }));
 
     try {
@@ -2070,6 +2287,10 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         useSavedSecret: shouldUseSavedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel)),
       });
 
+      if (!mountedRef.current || testNonceRef.current[channel.id] !== nonce) {
+        return;
+      }
+
       const text = result.success
         ? `连接成功${result.resolvedModel ? ` · ${result.resolvedModel}` : ''}${result.latencyMs ? ` · ${result.latencyMs} ms` : ''}`
         : buildLlmFailureText(result);
@@ -2077,23 +2298,28 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
 
       setTestStates((previous) => ({
         ...previous,
-        [index]: {
+        [channel.id]: {
           status: result.success ? 'success' : 'error',
           text,
           hint,
         },
       }));
     } catch (error: unknown) {
+      if (!mountedRef.current || testNonceRef.current[channel.id] !== nonce) {
+        return;
+      }
+
       const parsed = getParsedApiError(error);
       setTestStates((previous) => ({
         ...previous,
-        [index]: { status: 'error', text: parsed.message || '测试失败' },
+        [channel.id]: { status: 'error', text: parsed.message || '测试失败' },
       }));
     }
   };
 
   const handleDiscoverModels = async (channel: ChannelConfig) => {
     if (hasRuntimeOnlyMaskedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel))) {
+      delete discoveryNonceRef.current[channel.id];
       setDiscoveryStates((previous) => ({
         ...previous,
         [channel.id]: {
@@ -2131,7 +2357,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         useSavedSecret: shouldUseSavedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel)),
       });
 
-      if (discoveryNonceRef.current[channel.id] !== nonce) return;
+      if (!mountedRef.current || discoveryNonceRef.current[channel.id] !== nonce) return;
 
       setDiscoveryStates((previous) => ({
         ...previous,
@@ -2145,7 +2371,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         },
       }));
     } catch (error: unknown) {
-      if (discoveryNonceRef.current[channel.id] !== nonce) return;
+      if (!mountedRef.current || discoveryNonceRef.current[channel.id] !== nonce) return;
 
       const parsed = getParsedApiError(error);
       setDiscoveryStates((previous) => ({
@@ -2187,6 +2413,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     if (selected.length === 0) return;
 
     if (hasRuntimeOnlyMaskedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel))) {
+      delete capabilityNonceRef.current[channel.id];
       setCapabilityStates((previous) => ({
         ...previous,
         [channel.id]: {
@@ -2229,7 +2456,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         useSavedSecret: shouldUseSavedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel)),
       });
 
-      if (capabilityNonceRef.current[channel.id] !== nonce) return;
+      if (!mountedRef.current || capabilityNonceRef.current[channel.id] !== nonce) return;
 
       const capabilityResults = result.capabilityResults || {};
       const hasFailure = Object.values(capabilityResults).some((item) => item?.status === 'failed');
@@ -2250,7 +2477,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         },
       }));
     } catch (error: unknown) {
-      if (capabilityNonceRef.current[channel.id] !== nonce) return;
+      if (!mountedRef.current || capabilityNonceRef.current[channel.id] !== nonce) return;
 
       const parsed = getParsedApiError(error);
       setCapabilityStates((previous) => ({
@@ -2266,12 +2493,12 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     }
   };
 
-  const toggleKeyVisibility = (index: number, nextVisible: boolean) => {
-    setVisibleKeys((previous) => ({ ...previous, [index]: nextVisible }));
+  const toggleKeyVisibility = (channelId: string, nextVisible: boolean) => {
+    setVisibleKeys((previous) => ({ ...previous, [channelId]: nextVisible }));
   };
 
-  const toggleExpand = (index: number) => {
-    setExpandedRows((previous) => ({ ...previous, [index]: !previous[index] }));
+  const toggleExpand = (channelId: string) => {
+    setExpandedRows((previous) => ({ ...previous, [channelId]: !previous[channelId] }));
   };
 
   const setPrimaryModel = (value: string) => {
@@ -2323,21 +2550,33 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
               </div>
               <Badge variant="default" className="border-[var(--settings-border)] bg-[var(--settings-surface-hover)] text-muted-text">{channels.length} 个渠道</Badge>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button type="button" variant="settings-primary" className="whitespace-nowrap" disabled={busy} onClick={addChannel}>
                 + 添加渠道
               </Button>
-              <Select
-                value={addPreset}
-                onChange={setAddPreset}
-                options={LLM_PROVIDER_TEMPLATES.map((preset) => ({
-                  value: preset.channelId,
-                  label: preset.label,
-                }))}
-                disabled={busy}
-                placeholder="选择服务商"
-                className="flex-1"
-              />
+              <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:flex-1">
+                <Select
+                  value={addPreset}
+                  onChange={setAddPreset}
+                  options={LLM_PROVIDER_TEMPLATES.map((preset) => ({
+                    value: preset.channelId,
+                    label: preset.label,
+                  }))}
+                  disabled={busy}
+                  placeholder="选择服务商"
+                  className="min-w-0 flex-1"
+                />
+                {registration ? (
+                  <a
+                    href={registration.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="settings-button-secondary inline-flex h-11 shrink-0 items-center justify-center whitespace-nowrap rounded-xl border px-3 text-sm font-medium transition-all duration-200 hover:translate-y-[-1px] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-cyan/15"
+                  >
+                    {registration.label}
+                  </a>
+                ) : null}
+              </div>
             </div>
           </div>
 
@@ -2360,9 +2599,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                 channel={channel}
                 index={index}
                 busy={busy}
-                visibleKey={Boolean(visibleKeys[index])}
-                expanded={Boolean(expandedRows[index])}
-                testState={testStates[index]}
+                visibleKey={Boolean(visibleKeys[channel.id])}
+                expanded={Boolean(expandedRows[channel.id])}
+                testState={testStates[channel.id]}
                 discoveryState={discoveryStates[channel.id]}
                 capabilityState={capabilityStates[channel.id]}
                 modelProviderPrefixes={modelProviderPrefixSet}
@@ -2370,7 +2609,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                 onRemove={removeChannel}
                 onToggleExpand={toggleExpand}
                 onToggleKeyVisibility={toggleKeyVisibility}
-                onTest={(ch, idx) => void handleTest(ch, idx)}
+                onTest={(ch) => void handleTest(ch)}
                 onDiscoverModels={(channel) => void handleDiscoverModels(channel)}
                 onToggleCapability={toggleCapability}
                 onCheckCapabilities={(channel) => void handleCapabilityCheck(channel)}
@@ -2469,7 +2708,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                       label="备选模型"
                       fieldKey="LITELLM_FALLBACK_MODELS"
                       helpKey="settings.llm_channel.fallback_models"
-                      examples={['LITELLM_FALLBACK_MODELS=deepseek/deepseek-v4-pro,gemini/gemini-3-flash-preview']}
+                      examples={['LITELLM_FALLBACK_MODELS=deepseek/deepseek-v4-pro,gemini/gemini-3.5-flash-lite']}
                       compact
                     />
                     <div className="space-y-2 rounded-xl border settings-border-strong settings-surface-overlay-soft p-3">
@@ -2497,7 +2736,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                       label="Vision 模型"
                       fieldKey="VISION_MODEL"
                       helpKey="settings.llm_channel.vision_model"
-                      examples={['VISION_MODEL=gemini/gemini-3.1-pro-preview']}
+                      examples={['VISION_MODEL=gemini/gemini-3.6-flash']}
                       compact
                     />
                     <Select
